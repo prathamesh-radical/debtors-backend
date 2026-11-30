@@ -4,7 +4,9 @@ import dotenv from "dotenv";
 import db from "../db/DbConnect.js";
 import { OAuth2Client } from 'google-auth-library';
 import nodemailer from "nodemailer";
-import { randomInt } from "node:crypto";
+import { randomBytes, randomInt } from "node:crypto";
+import { sendWelcomeEmail } from "../services/welcomeEmail.js";
+import { addBrevoUserContact } from "../services/brevoContactService.js";
 
 dotenv.config();
 
@@ -33,6 +35,52 @@ const ensurePasswordResetTable = async () => {
 };
 
 const normalizeEmail = (email) => typeof email === "string" ? email.trim().toLowerCase() : "";
+
+const sendRegistrationWelcomeEmail = async (user) => {
+    let claimed = false;
+    let brevoContactAdded = false;
+    let emailSent = false;
+
+    try {
+        const [claimResult] = await db.promise().query(
+            "UPDATE users SET email_status = 'sending' WHERE id = ? AND email_status = 'pending'",
+            [user.id]
+        );
+        if (claimResult.affectedRows !== 1) {
+            return { brevoContactAdded, welcomeEmailSent: emailSent };
+        }
+
+        claimed = true;
+        brevoContactAdded = await addBrevoUserContact(user);
+        if (!brevoContactAdded) {
+            await db.promise().query(
+                "UPDATE users SET email_status = 'pending' WHERE id = ? AND email_status = 'sending'",
+                [user.id]
+            );
+            return { brevoContactAdded, welcomeEmailSent: emailSent };
+        }
+
+        emailSent = await sendWelcomeEmail(user);
+        await db.promise().query(
+            "UPDATE users SET email_status = ? WHERE id = ? AND email_status = 'sending'",
+            [emailSent ? 'sent' : 'pending', user.id]
+        );
+        return { brevoContactAdded, welcomeEmailSent: emailSent };
+    } catch (error) {
+        console.error("Registration welcome email and contact sync could not be completed:", error);
+        if (claimed && !emailSent) {
+            try {
+                await db.promise().query(
+                    "UPDATE users SET email_status = 'pending' WHERE id = ? AND email_status = 'sending'",
+                    [user.id]
+                );
+            } catch (resetError) {
+                console.error("Could not reset the first-login welcome email status:", resetError);
+            }
+        }
+        return { brevoContactAdded, welcomeEmailSent: emailSent };
+    }
+};
 
 const Registration = async (req, res) => {
     const { firstname, lastname, email, password, confirmPassword, currency, country } = req.body;
@@ -64,11 +112,26 @@ const Registration = async (req, res) => {
                 db.query(
                     "INSERT INTO users (firstname, lastname, email, password, currency, country) VALUES (?, ?, ?, ?, ?, ?)",
                     [firstname, lastname, email, hashedPassword, currency, country],
-                    (err, result) => {
+                    async (err, result) => {
                         if (err) {
                             return res.status(500).json({ message: "Error while registering you", success: false });
                         }
-                        return res.status(200).json({ message: "User Registered Successfully", success: true });
+                        const signupSync = await sendRegistrationWelcomeEmail({
+                            id: result.insertId,
+                            firstname,
+                            lastname,
+                            email,
+                            country
+                        });
+                        return res.status(200).json({
+                            message: signupSync.brevoContactAdded && signupSync.welcomeEmailSent
+                                ? "User registered successfully. A welcome email has been sent."
+                                : !signupSync.brevoContactAdded
+                                    ? "User registered successfully, but Brevo contact sync failed and the welcome email was not sent."
+                                    : "User registered successfully, but the welcome email could not be sent.",
+                            success: true,
+                            ...signupSync
+                        });
                     }
                 );
             }
@@ -174,25 +237,34 @@ const GoogleLogin = async (req, res) => {
 };
 
 const RegisterGoogleUser = async (req, res) => {
-    const { firstname, lastname, email, password, profile_url, google_id, currency, country } = req.body;
+    const { firstname, lastname, email, profile_url, google_id, currency, country } = req.body;
     try {
-        const hashedPassword = await bcrypt.hash(password, 10);
+        const generatedPassword = randomBytes(32).toString('hex');
+        const hashedPassword = await bcrypt.hash(generatedPassword, 10);
 
         db.query(
             'INSERT INTO users (firstname, lastname, email, password, profile_url, google_id, currency, country) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
             [firstname, lastname, email, hashedPassword, profile_url, google_id, currency || 'USD', country || ''],
-            (err, result) => {
+            async (err, result) => {
                 if (err) {
                     return res.status(500).json({ message: 'Failed to create user', success: false });
                 }
 
                 const userId = result.insertId;
+                const signupSync = await sendRegistrationWelcomeEmail({
+                    id: userId,
+                    firstname,
+                    lastname,
+                    email,
+                    country: country || ''
+                });
                 const token = jwt.sign({ id: userId }, process.env.JWT_SECRET, { expiresIn: '3650d' });
 
                 return res.status(201).json({
                     message: 'Account created successfully',
                     success: true,
                     token,
+                    ...signupSync,
                     user: {
                         id: userId,
                         firstname,
@@ -305,13 +377,41 @@ const UpdateSettings = (req, res) => {
 
     values.push(userId);
 
-    db.query(`UPDATE users SET ${fields.join(", ")} WHERE id = ?`, values, (err, results) => {
+    db.query(`UPDATE users SET ${fields.join(", ")} WHERE id = ?`, values, async (err, results) => {
         if (err) {
             return res.status(500).json({ message: "Database error", success: false });
         }
-        if (results.affectedRows === 0) {
+        if (results.affectedRows === 0 && !country) {
             return res.status(404).json({ message: "User not found", success: false });
         }
+
+        if (country) {
+            try {
+                const [users] = await db.promise().query(
+                    "SELECT firstname, lastname, email, country FROM users WHERE id = ?",
+                    [userId]
+                );
+                if (users.length === 0) {
+                    return res.status(404).json({ message: "User not found", success: false });
+                }
+                const brevoContactSynced = await addBrevoUserContact(users[0]);
+                return res.status(200).json({
+                    message: brevoContactSynced
+                        ? "Settings updated successfully"
+                        : "Settings updated successfully, but the Brevo contact sync failed",
+                    success: true,
+                    brevoContactSynced
+                });
+            } catch (error) {
+                console.error("Could not sync the updated country to Brevo:", error);
+                return res.status(200).json({
+                    message: "Settings updated successfully, but the Brevo contact sync failed",
+                    success: true,
+                    brevoContactSynced: false
+                });
+            }
+        }
+
         return res.status(200).json({ message: "Settings updated successfully", success: true });
     });
 };
