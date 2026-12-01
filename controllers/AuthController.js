@@ -3,15 +3,17 @@ import bcrypt from "bcrypt";
 import dotenv from "dotenv";
 import db from "../db/DbConnect.js";
 import { OAuth2Client } from 'google-auth-library';
-import nodemailer from "nodemailer";
 import { randomBytes, randomInt } from "node:crypto";
 import { sendWelcomeEmail } from "../services/welcomeEmail.js";
 import { addBrevoUserContact } from "../services/brevoContactService.js";
+import { sendPasswordResetEmail } from "../services/passwordResetEmail.js";
+import { sendRegistrationVerificationEmail } from "../services/registrationVerificationEmail.js";
 
 dotenv.config();
 
 const googleClient = new OAuth2Client(process.env.GOOGLE_WEB_CLIENT_ID);
 let passwordResetTablePromise;
+let registrationEmailCodeTablePromise;
 
 const ensurePasswordResetTable = async () => {
     if (!passwordResetTablePromise) {
@@ -32,6 +34,26 @@ const ensurePasswordResetTable = async () => {
     }
 
     await passwordResetTablePromise;
+};
+
+const ensureRegistrationEmailCodeTable = async () => {
+    if (!registrationEmailCodeTablePromise) {
+        registrationEmailCodeTablePromise = db.promise().query(`
+            CREATE TABLE IF NOT EXISTS registration_email_codes (
+                email VARCHAR(255) NOT NULL PRIMARY KEY,
+                code_hash VARCHAR(255) NOT NULL,
+                expires_at DATETIME NOT NULL,
+                verified_at DATETIME NULL,
+                attempts TINYINT UNSIGNED NOT NULL DEFAULT 0,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+            ) ENGINE=InnoDB
+        `).catch((error) => {
+            registrationEmailCodeTablePromise = null;
+            throw error;
+        });
+    }
+
+    await registrationEmailCodeTablePromise;
 };
 
 const normalizeEmail = (email) => typeof email === "string" ? email.trim().toLowerCase() : "";
@@ -82,62 +104,240 @@ const sendRegistrationWelcomeEmail = async (user) => {
     }
 };
 
-const Registration = async (req, res) => {
-    const { firstname, lastname, email, password, confirmPassword, currency, country } = req.body;
-
-    const emailPattern = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
-    if (!emailPattern.test(email)) {
+const RequestRegistrationEmailCode = async (req, res) => {
+    const email = normalizeEmail(req.body?.email);
+    const firstName = typeof req.body?.firstname === "string" ? req.body.firstname.trim() : "";
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
         return res.status(400).json({ message: "Please enter a valid email address.", success: false });
     }
-
-    if (!firstname || !lastname || !email || !password || !confirmPassword || !currency || !country) {
-        return res.status(400).json({ message: "All fields are required", success: false });
-    }
-
-    if (password !== confirmPassword) {
-        return res.status(400).json({ message: "Passwords do not match", success: false });
+    if (!process.env.JWT_SECRET) {
+        console.error("JWT_SECRET is not configured.");
+        return res.status(500).json({ message: "Unable to verify email addresses right now.", success: false });
     }
 
     try {
-        const hashedPassword = await bcrypt.hash(password, 10);
+        await ensureRegistrationEmailCodeTable();
+        const [users] = await db.promise().query(
+            "SELECT id FROM users WHERE LOWER(email) = ? LIMIT 1",
+            [email]
+        );
+        if (users.length > 0) {
+            return res.status(409).json({ message: "An account already exists with this email address.", success: false });
+        }
 
-        db.query("SELECT * FROM users WHERE email = ?", [email], (err, result) => {
-            if (err) {
-                return res.status(500).json({ message: "Error checking user existence", success: false });
-            }
+        const code = String(randomInt(100000, 1000000));
+        const codeHash = await bcrypt.hash(code, 10);
+        await db.promise().query(
+            `INSERT INTO registration_email_codes (email, code_hash, expires_at, verified_at, attempts)
+             VALUES (?, ?, DATE_ADD(UTC_TIMESTAMP(), INTERVAL 10 MINUTE), NULL, 0)
+             ON DUPLICATE KEY UPDATE
+                code_hash = VALUES(code_hash),
+                expires_at = VALUES(expires_at),
+                verified_at = NULL,
+                attempts = 0`,
+            [email, codeHash]
+        );
 
-            if (result.length > 0) {
-                return res.status(400).json({ message: "User already exists with this email", success: false });
-            } else {
-                db.query(
-                    "INSERT INTO users (firstname, lastname, email, password, currency, country) VALUES (?, ?, ?, ?, ?, ?)",
-                    [firstname, lastname, email, hashedPassword, currency, country],
-                    async (err, result) => {
-                        if (err) {
-                            return res.status(500).json({ message: "Error while registering you", success: false });
-                        }
-                        const signupSync = await sendRegistrationWelcomeEmail({
-                            id: result.insertId,
-                            firstname,
-                            lastname,
-                            email,
-                            country
-                        });
-                        return res.status(200).json({
-                            message: signupSync.brevoContactAdded && signupSync.welcomeEmailSent
-                                ? "User registered successfully. A welcome email has been sent."
-                                : !signupSync.brevoContactAdded
-                                    ? "User registered successfully, but Brevo contact sync failed and the welcome email was not sent."
-                                    : "User registered successfully, but the welcome email could not be sent.",
-                            success: true,
-                            ...signupSync
-                        });
-                    }
-                );
-            }
+        try {
+            await sendRegistrationVerificationEmail(email, code, firstName);
+        } catch (mailError) {
+            console.error("Registration verification email could not be sent:", mailError);
+            await db.promise().query(
+                "DELETE FROM registration_email_codes WHERE email = ? AND code_hash = ?",
+                [email, codeHash]
+            );
+            throw mailError;
+        }
+
+        return res.status(200).json({ message: "Verification code sent to your email.", success: true });
+    } catch (error) {
+        console.error("Registration verification code request failed:", error);
+        return res.status(500).json({ message: "We could not send a verification code right now. Please try again.", success: false });
+    }
+};
+
+const VerifyRegistrationEmailCode = async (req, res) => {
+    const email = normalizeEmail(req.body?.email);
+    const code = String(req.body?.code || "");
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !/^\d{6}$/.test(code)) {
+        return res.status(400).json({ message: "A valid email address and 6-digit code are required.", success: false });
+    }
+    if (!process.env.JWT_SECRET) {
+        console.error("JWT_SECRET is not configured.");
+        return res.status(500).json({ message: "Unable to verify the email right now.", success: false });
+    }
+
+    let connection;
+    try {
+        await ensureRegistrationEmailCodeTable();
+        connection = await db.promise().getConnection();
+        await connection.beginTransaction();
+        const [codes] = await connection.query(
+            `SELECT code_hash FROM registration_email_codes
+             WHERE email = ? AND expires_at > UTC_TIMESTAMP() AND attempts < 5
+             FOR UPDATE`,
+            [email]
+        );
+        if (codes.length === 0) {
+            await connection.rollback();
+            return res.status(400).json({ message: "The verification code is invalid or has expired.", success: false });
+        }
+        if (!(await bcrypt.compare(code, codes[0].code_hash))) {
+            await connection.query(
+                "UPDATE registration_email_codes SET attempts = attempts + 1 WHERE email = ? AND attempts < 5",
+                [email]
+            );
+            await connection.commit();
+            return res.status(400).json({ message: "The verification code is invalid or has expired.", success: false });
+        }
+
+        const [users] = await connection.query(
+            "SELECT id FROM users WHERE LOWER(email) = ? LIMIT 1",
+            [email]
+        );
+        if (users.length > 0) {
+            await connection.rollback();
+            return res.status(409).json({ message: "An account already exists with this email address.", success: false });
+        }
+
+        await connection.query(
+            "UPDATE registration_email_codes SET verified_at = UTC_TIMESTAMP() WHERE email = ?",
+            [email]
+        );
+        await connection.commit();
+        connection.release();
+        connection = null;
+        const emailVerificationToken = jwt.sign(
+            { email, purpose: "registration-email-verification" },
+            process.env.JWT_SECRET,
+            { expiresIn: "15m" }
+        );
+        return res.status(200).json({
+            message: "Email address verified.",
+            success: true,
+            emailVerificationToken
         });
     } catch (error) {
+        if (connection) {
+            try {
+                await connection.rollback();
+            } catch (rollbackError) {
+                console.error("Email verification transaction rollback failed:", rollbackError);
+            }
+        }
+        console.error("Registration email verification failed:", error);
+        return res.status(500).json({ message: "Unable to verify the email right now.", success: false });
+    } finally {
+        if (connection) {
+            connection.release();
+        }
+    }
+};
+
+const Registration = async (req, res) => {
+    const { firstname, lastname, email: submittedEmail, password, confirmPassword, currency, country, emailVerificationToken } = req.body || {};
+    const email = typeof submittedEmail === "string" ? submittedEmail.trim() : "";
+    const normalizedEmail = normalizeEmail(email);
+
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+        return res.status(400).json({ message: "Please enter a valid email address.", success: false });
+    }
+    if (!firstname || !lastname || !email || !password || !confirmPassword || !currency || !country) {
+        return res.status(400).json({ message: "All fields are required", success: false });
+    }
+    if (password !== confirmPassword) {
+        return res.status(400).json({ message: "Passwords do not match", success: false });
+    }
+    if (typeof emailVerificationToken !== "string" || !emailVerificationToken) {
+        return res.status(403).json({ message: "Please verify your email address before creating an account.", success: false });
+    }
+    if (!process.env.JWT_SECRET) {
+        console.error("JWT_SECRET is not configured.");
+        return res.status(500).json({ message: "Unable to validate email verification right now.", success: false });
+    }
+
+    let verification;
+    try {
+        verification = jwt.verify(emailVerificationToken, process.env.JWT_SECRET);
+    } catch (error) {
+        return res.status(403).json({ message: "Email verification is invalid or has expired. Please verify your email again.", success: false });
+    }
+    if (verification.purpose !== "registration-email-verification" || verification.email !== normalizedEmail) {
+        return res.status(403).json({ message: "Please verify the email address used for this account.", success: false });
+    }
+
+    let connection;
+    try {
+        await ensureRegistrationEmailCodeTable();
+        connection = await db.promise().getConnection();
+        await connection.beginTransaction();
+        const [verifiedCodes] = await connection.query(
+            `SELECT email FROM registration_email_codes
+             WHERE email = ? AND verified_at IS NOT NULL
+               AND verified_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL 15 MINUTE)
+             FOR UPDATE`,
+            [normalizedEmail]
+        );
+        if (verifiedCodes.length === 0) {
+            await connection.rollback();
+            return res.status(403).json({ message: "Email verification is invalid or has expired. Please verify your email again.", success: false });
+        }
+
+        const [existingUsers] = await connection.query(
+            "SELECT id FROM users WHERE LOWER(email) = ? LIMIT 1",
+            [normalizedEmail]
+        );
+        if (existingUsers.length > 0) {
+            await connection.rollback();
+            return res.status(409).json({ message: "User already exists with this email", success: false });
+        }
+
+        const hashedPassword = await bcrypt.hash(password, 10);
+        const [result] = await connection.query(
+            "INSERT INTO users (firstname, lastname, email, password, currency, country) VALUES (?, ?, ?, ?, ?, ?)",
+            [firstname, lastname, email, hashedPassword, currency, country]
+        );
+        await connection.query(
+            "DELETE FROM registration_email_codes WHERE email = ?",
+            [normalizedEmail]
+        );
+        await connection.commit();
+        connection.release();
+        connection = null;
+
+        const signupSync = await sendRegistrationWelcomeEmail({
+            id: result.insertId,
+            firstname,
+            lastname,
+            email,
+            country
+        });
+        return res.status(200).json({
+            message: signupSync.brevoContactAdded && signupSync.welcomeEmailSent
+                ? "User registered successfully. A welcome email has been sent."
+                : !signupSync.brevoContactAdded
+                    ? "User registered successfully, but Brevo contact sync failed and the welcome email was not sent."
+                    : "User registered successfully, but the welcome email could not be sent.",
+            success: true,
+            ...signupSync
+        });
+    } catch (error) {
+        if (connection) {
+            try {
+                await connection.rollback();
+            } catch (rollbackError) {
+                console.error("Registration transaction rollback failed:", rollbackError);
+            }
+        }
+        if (error.code === "ER_DUP_ENTRY") {
+            return res.status(409).json({ message: "User already exists with this email", success: false });
+        }
+        console.error("Registration failed:", error);
         return res.status(500).json({ message: "Internal Server Error", success: false });
+    } finally {
+        if (connection) {
+            connection.release();
+        }
     }
 };
 
@@ -452,12 +652,6 @@ const ForgotPassword = async (req, res) => {
         return res.status(400).json({ message: "Please enter a valid email address.", success: false });
     }
 
-    const { SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD } = process.env;
-    // if (!SMTP_HOST || !SMTP_PORT || !SMTP_USER || !SMTP_PASSWORD) {
-    //     console.log("Password reset email is not configured. Set SMTP_HOST, SMTP_PORT, SMTP_USER, and SMTP_PASSWORD.");
-    //     return res.status(503).json({ message: "We could not send a code right now. Please try again.", success: false });
-    // }
-
     try {
         await ensurePasswordResetTable();
         const [users] = await db.promise().query(
@@ -485,23 +679,10 @@ const ForgotPassword = async (req, res) => {
             [email, codeHash]
         );
 
-        const transporter = nodemailer.createTransport({
-            host: SMTP_HOST,
-            port: Number(SMTP_PORT),
-            secure: process.env.SMTP_SECURE === "true",
-            auth: { user: SMTP_USER, pass: SMTP_PASSWORD }
-        });
-
         try {
-            await transporter.sendMail({
-                from: process.env.SMTP_FROM || SMTP_USER,
-                to: email,
-                subject: "Your Debtors password reset code",
-                text: `Your password reset verification code is ${code}. It expires in 10 minutes.`,
-                html: `<p>Your password reset verification code is <strong>${code}</strong>.</p><p>It expires in 10 minutes. If you did not request this, you can ignore this email.</p>`
-            });
+            await sendPasswordResetEmail(email, code);
         } catch (mailError) {
-            console.log("mailError", mailError);
+            console.error("Brevo password reset email could not be sent:", mailError);
             await db.promise().query(
                 "DELETE FROM password_reset_codes WHERE email = ? AND code_hash = ?",
                 [email, codeHash]
@@ -706,5 +887,6 @@ const UpdatePremiumStatus = (req, res) => {
 
 export {
     Registration, Login, GoogleLogin, RegisterGoogleUser, SetPassword, UpdateProfile, UpdateSettings, VerifyPassword,
-    ForgotPassword, VerifyPasswordResetCode, ResetPassword, DeleteAccount, UpdatePremiumStatus
+    ForgotPassword, VerifyPasswordResetCode, ResetPassword, RequestRegistrationEmailCode, VerifyRegistrationEmailCode,
+    DeleteAccount, UpdatePremiumStatus
 };
