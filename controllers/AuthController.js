@@ -14,6 +14,8 @@ dotenv.config();
 const googleClient = new OAuth2Client(process.env.GOOGLE_WEB_CLIENT_ID);
 let passwordResetTablePromise;
 let registrationEmailCodeTablePromise;
+let userEmailVerificationTablePromise;
+let accountEmailChangeCodeTablePromise;
 
 const ensurePasswordResetTable = async () => {
     if (!passwordResetTablePromise) {
@@ -54,6 +56,46 @@ const ensureRegistrationEmailCodeTable = async () => {
     }
 
     await registrationEmailCodeTablePromise;
+};
+
+const ensureUserEmailVerificationTable = async () => {
+    if (!userEmailVerificationTablePromise) {
+        userEmailVerificationTablePromise = db.promise().query(`
+            CREATE TABLE IF NOT EXISTS user_email_verifications (
+                user_id BIGINT UNSIGNED NOT NULL PRIMARY KEY,
+                email VARCHAR(255) NOT NULL,
+                verified_at DATETIME NOT NULL,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                KEY idx_user_email_verifications_email (email)
+            ) ENGINE=InnoDB
+        `).catch((error) => {
+            userEmailVerificationTablePromise = null;
+            throw error;
+        });
+    }
+
+    await userEmailVerificationTablePromise;
+};
+
+const ensureAccountEmailChangeCodeTable = async () => {
+    if (!accountEmailChangeCodeTablePromise) {
+        accountEmailChangeCodeTablePromise = db.promise().query(`
+            CREATE TABLE IF NOT EXISTS account_email_change_codes (
+                user_id BIGINT UNSIGNED NOT NULL PRIMARY KEY,
+                email VARCHAR(255) NOT NULL,
+                code_hash VARCHAR(255) NOT NULL,
+                expires_at DATETIME NOT NULL,
+                attempts TINYINT UNSIGNED NOT NULL DEFAULT 0,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                KEY idx_account_email_change_codes_email (email)
+            ) ENGINE=InnoDB
+        `).catch((error) => {
+            accountEmailChangeCodeTablePromise = null;
+            throw error;
+        });
+    }
+
+    await accountEmailChangeCodeTablePromise;
 };
 
 const normalizeEmail = (email) => typeof email === "string" ? email.trim().toLowerCase() : "";
@@ -234,6 +276,287 @@ const VerifyRegistrationEmailCode = async (req, res) => {
     }
 };
 
+const RequestAccountEmailCode = async (req, res) => {
+    let codeHash;
+    let email;
+    try {
+        await ensureRegistrationEmailCodeTable();
+        await ensureUserEmailVerificationTable();
+        const [users] = await db.promise().query(
+            `SELECT u.email, u.firstname, v.user_id AS verified_user_id
+             FROM users u
+             LEFT JOIN user_email_verifications v
+               ON v.user_id = u.id AND v.email = LOWER(u.email)
+             WHERE u.id = ? LIMIT 1`,
+            [req.userId]
+        );
+        if (users.length === 0) {
+            return res.status(404).json({ message: "User not found.", success: false });
+        }
+
+        const user = users[0];
+        if (user.verified_user_id) {
+            return res.status(200).json({ message: "Your email address is already verified.", success: true, emailVerified: true });
+        }
+
+        email = normalizeEmail(user.email);
+        const code = String(randomInt(100000, 1000000));
+        codeHash = await bcrypt.hash(code, 10);
+        await db.promise().query(
+            `INSERT INTO registration_email_codes (email, code_hash, expires_at, verified_at, attempts)
+             VALUES (?, ?, DATE_ADD(UTC_TIMESTAMP(), INTERVAL 10 MINUTE), NULL, 0)
+             ON DUPLICATE KEY UPDATE
+                code_hash = VALUES(code_hash),
+                expires_at = VALUES(expires_at),
+                verified_at = NULL,
+                attempts = 0`,
+            [email, codeHash]
+        );
+
+        try {
+            await sendRegistrationVerificationEmail(email, code, user.firstname);
+        } catch (mailError) {
+            console.error("Account email verification message could not be sent:", mailError);
+            await db.promise().query(
+                "DELETE FROM registration_email_codes WHERE email = ? AND code_hash = ?",
+                [email, codeHash]
+            );
+            throw mailError;
+        }
+
+        return res.status(200).json({ message: "Verification code sent to your account email.", success: true });
+    } catch (error) {
+        console.error("Account email verification code request failed:", error);
+        return res.status(500).json({ message: "We could not send a verification code right now. Please try again.", success: false });
+    }
+};
+
+const VerifyAccountEmailCode = async (req, res) => {
+    const code = String(req.body?.code || "");
+    if (!/^\d{6}$/.test(code)) {
+        return res.status(400).json({ message: "A 6-digit verification code is required.", success: false });
+    }
+
+    let connection;
+    try {
+        await ensureRegistrationEmailCodeTable();
+        await ensureUserEmailVerificationTable();
+        connection = await db.promise().getConnection();
+        await connection.beginTransaction();
+
+        const [records] = await connection.query(
+            `SELECT u.email, c.code_hash
+             FROM users u
+             JOIN registration_email_codes c ON c.email = LOWER(u.email)
+             WHERE u.id = ? AND c.expires_at > UTC_TIMESTAMP() AND c.attempts < 5
+             FOR UPDATE`,
+            [req.userId]
+        );
+        if (records.length === 0) {
+            await connection.rollback();
+            return res.status(400).json({ message: "The verification code is invalid or has expired.", success: false });
+        }
+
+        if (!(await bcrypt.compare(code, records[0].code_hash))) {
+            await connection.query(
+                "UPDATE registration_email_codes SET attempts = attempts + 1 WHERE email = ? AND attempts < 5",
+                [normalizeEmail(records[0].email)]
+            );
+            await connection.commit();
+            return res.status(400).json({ message: "The verification code is invalid or has expired.", success: false });
+        }
+
+        const email = normalizeEmail(records[0].email);
+        await connection.query(
+            `INSERT INTO user_email_verifications (user_id, email, verified_at)
+             VALUES (?, ?, UTC_TIMESTAMP())
+             ON DUPLICATE KEY UPDATE email = VALUES(email), verified_at = VALUES(verified_at)`,
+            [req.userId, email]
+        );
+        await connection.query(
+            "DELETE FROM registration_email_codes WHERE email = ?",
+            [email]
+        );
+        await connection.commit();
+        return res.status(200).json({
+            message: "Your email address has been verified.",
+            success: true,
+            emailVerified: true
+        });
+    } catch (error) {
+        if (connection) {
+            try {
+                await connection.rollback();
+            } catch (rollbackError) {
+                console.error("Account email verification rollback failed:", rollbackError);
+            }
+        }
+        console.error("Account email verification failed:", error);
+        return res.status(500).json({ message: "Unable to verify your email right now.", success: false });
+    } finally {
+        if (connection) {
+            connection.release();
+        }
+    }
+};
+
+const RequestAccountEmailChangeCode = async (req, res) => {
+    const email = normalizeEmail(req.body?.email);
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return res.status(400).json({ message: "Please enter a valid email address.", success: false });
+    }
+
+    let codeHash;
+    try {
+        await ensureAccountEmailChangeCodeTable();
+        const [users] = await db.promise().query(
+            "SELECT email, firstname FROM users WHERE id = ? LIMIT 1",
+            [req.userId]
+        );
+        if (users.length === 0) {
+            return res.status(404).json({ message: "User not found.", success: false });
+        }
+
+        const user = users[0];
+        if (email === normalizeEmail(user.email)) {
+            return res.status(400).json({ message: "This email address is already on your account.", success: false });
+        }
+
+        const [existingUsers] = await db.promise().query(
+            "SELECT id FROM users WHERE LOWER(email) = ? AND id <> ? LIMIT 1",
+            [email, req.userId]
+        );
+        if (existingUsers.length > 0) {
+            return res.status(409).json({ message: "This email address is already in use.", success: false });
+        }
+
+        const code = String(randomInt(100000, 1000000));
+        codeHash = await bcrypt.hash(code, 10);
+        await db.promise().query(
+            `INSERT INTO account_email_change_codes (user_id, email, code_hash, expires_at, attempts)
+             VALUES (?, ?, ?, DATE_ADD(UTC_TIMESTAMP(), INTERVAL 10 MINUTE), 0)
+             ON DUPLICATE KEY UPDATE
+                email = VALUES(email),
+                code_hash = VALUES(code_hash),
+                expires_at = VALUES(expires_at),
+                attempts = 0`,
+            [req.userId, email, codeHash]
+        );
+
+        try {
+            await sendRegistrationVerificationEmail(email, code, user.firstname);
+        } catch (mailError) {
+            console.error("Email change verification message could not be sent:", mailError);
+            await db.promise().query(
+                "DELETE FROM account_email_change_codes WHERE user_id = ? AND code_hash = ?",
+                [req.userId, codeHash]
+            );
+            throw mailError;
+        }
+
+        return res.status(200).json({
+            message: "Verification code sent to your new email address.",
+            success: true,
+            email
+        });
+    } catch (error) {
+        console.error("Email change verification code request failed:", error);
+        return res.status(500).json({ message: "We could not send a verification code right now. Please try again.", success: false });
+    }
+};
+
+const VerifyAccountEmailChangeCode = async (req, res) => {
+    const code = String(req.body?.code || "");
+    const requestedEmail = normalizeEmail(req.body?.email);
+    if (!/^\d{6}$/.test(code)) {
+        return res.status(400).json({ message: "A 6-digit verification code is required.", success: false });
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(requestedEmail)) {
+        return res.status(400).json({ message: "Please enter a valid email address.", success: false });
+    }
+
+    let connection;
+    try {
+        await ensureAccountEmailChangeCodeTable();
+        await ensureUserEmailVerificationTable();
+        connection = await db.promise().getConnection();
+        await connection.beginTransaction();
+
+        const [records] = await connection.query(
+            `SELECT c.email, c.code_hash, u.firstname, u.lastname
+             FROM account_email_change_codes c
+             JOIN users u ON u.id = c.user_id
+             WHERE c.user_id = ? AND c.expires_at > UTC_TIMESTAMP() AND c.attempts < 5
+             FOR UPDATE`,
+            [req.userId]
+        );
+        if (records.length === 0 || normalizeEmail(records[0].email) !== requestedEmail) {
+            await connection.rollback();
+            return res.status(400).json({ message: "The verification code is invalid or has expired.", success: false });
+        }
+
+        if (!(await bcrypt.compare(code, records[0].code_hash))) {
+            await connection.query(
+                "UPDATE account_email_change_codes SET attempts = attempts + 1 WHERE user_id = ? AND attempts < 5",
+                [req.userId]
+            );
+            await connection.commit();
+            return res.status(400).json({ message: "The verification code is invalid or has expired.", success: false });
+        }
+
+        const [existingUsers] = await connection.query(
+            "SELECT id FROM users WHERE LOWER(email) = ? AND id <> ? LIMIT 1",
+            [requestedEmail, req.userId]
+        );
+        if (existingUsers.length > 0) {
+            await connection.rollback();
+            return res.status(409).json({ message: "This email address is already in use.", success: false });
+        }
+
+        const firstName = typeof req.body.firstName === "string" ? req.body.firstName.trim() : records[0].firstname;
+        const lastName = typeof req.body.lastName === "string" ? req.body.lastName.trim() : records[0].lastname;
+        await connection.query(
+            "UPDATE users SET firstname = ?, lastname = ?, email = ? WHERE id = ?",
+            [firstName, lastName, requestedEmail, req.userId]
+        );
+        await connection.query(
+            `INSERT INTO user_email_verifications (user_id, email, verified_at)
+             VALUES (?, ?, UTC_TIMESTAMP())
+             ON DUPLICATE KEY UPDATE email = VALUES(email), verified_at = VALUES(verified_at)`,
+            [req.userId, requestedEmail]
+        );
+        await connection.query(
+            "DELETE FROM account_email_change_codes WHERE user_id = ?",
+            [req.userId]
+        );
+        await connection.commit();
+
+        return res.status(200).json({
+            message: "Your new email address has been verified and saved.",
+            success: true,
+            email: requestedEmail,
+            emailVerified: true
+        });
+    } catch (error) {
+        if (connection) {
+            try {
+                await connection.rollback();
+            } catch (rollbackError) {
+                console.error("Email change verification rollback failed:", rollbackError);
+            }
+        }
+        if (error.code === "ER_DUP_ENTRY") {
+            return res.status(409).json({ message: "This email address is already in use.", success: false });
+        }
+        console.error("Email change verification failed:", error);
+        return res.status(500).json({ message: "Unable to verify your new email right now.", success: false });
+    } finally {
+        if (connection) {
+            connection.release();
+        }
+    }
+};
+
 const Registration = async (req, res) => {
     const { firstname, lastname, email: submittedEmail, password, confirmPassword, currency, country, emailVerificationToken } = req.body || {};
     const email = typeof submittedEmail === "string" ? submittedEmail.trim() : "";
@@ -269,6 +592,7 @@ const Registration = async (req, res) => {
     let connection;
     try {
         await ensureRegistrationEmailCodeTable();
+        await ensureUserEmailVerificationTable();
         connection = await db.promise().getConnection();
         await connection.beginTransaction();
         const [verifiedCodes] = await connection.query(
@@ -296,6 +620,12 @@ const Registration = async (req, res) => {
         const [result] = await connection.query(
             "INSERT INTO users (firstname, lastname, email, password, currency, country) VALUES (?, ?, ?, ?, ?, ?)",
             [firstname, lastname, email, hashedPassword, currency, country]
+        );
+        await connection.query(
+            `INSERT INTO user_email_verifications (user_id, email, verified_at)
+             VALUES (?, ?, UTC_TIMESTAMP())
+             ON DUPLICATE KEY UPDATE email = VALUES(email), verified_at = VALUES(verified_at)`,
+            [result.insertId, normalizedEmail]
         );
         await connection.query(
             "DELETE FROM registration_email_codes WHERE email = ?",
@@ -353,91 +683,177 @@ const Login = async (req, res) => {
     }
 
     try {
-        db.query("SELECT * FROM users WHERE email = ?", [email], async (err, results) => {
-            if (err) {
-                return res.status(500).json({ message: "Database error", success: false });
+        await ensureUserEmailVerificationTable();
+        db.query(
+            `SELECT u.*,
+                    CASE WHEN (u.google_id IS NOT NULL AND u.google_id <> '')
+                              OR v.user_id IS NOT NULL THEN 1 ELSE 0 END AS email_verified
+             FROM users u
+             LEFT JOIN user_email_verifications v
+               ON v.user_id = u.id AND v.email = LOWER(u.email)
+             WHERE u.email = ?`,
+            [email],
+            async (err, results) => {
+                if (err) {
+                    return res.status(500).json({ message: "Database error", success: false });
+                }
+
+                if (results.length === 0) {
+                    return res.status(401).json({ message: "Invalid email or password", success: false });
+                }
+
+                const user = results[0];
+
+                const isPasswordValid = await bcrypt.compare(password, user.password);
+                if (!isPasswordValid) {
+                    return res.status(401).json({ message: "Invalid email or password", success: false });
+                }
+
+                const token = jwt.sign({ id: user.id }, process.env.JWT_SECRET, { expiresIn: '3650d' });
+
+                const userData = {
+                    id: user.id,
+                    firstname: user.firstname,
+                    lastname: user.lastname,
+                    email: user.email,
+                    profile_url: user.profile_url,
+                    created_at: user.created_at,
+                    is_premium: user.is_premium,
+                    currency: user.currency,
+                    country: user.country,
+                    email_verified: user.email_verified
+                };
+
+                return res.status(200).json({ message: "Login successful", success: true, token, user: userData });
             }
-
-            if (results.length === 0) {
-                return res.status(401).json({ message: "Invalid email or password", success: false });
-            }
-
-            const user = results[0];
-
-            const isPasswordValid = await bcrypt.compare(password, user.password);
-            if (!isPasswordValid) {
-                return res.status(401).json({ message: "Invalid email or password", success: false });
-            }
-
-            const token = jwt.sign({ id: user.id }, process.env.JWT_SECRET, { expiresIn: '3650d' });
-
-            const userData = {
-                id: user.id,
-                firstname: user.firstname,
-                lastname: user.lastname,
-                email: user.email,
-                profile_url: user.profile_url,
-                created_at: user.created_at,
-                is_premium: user.is_premium
-            };
-
-            return res.status(200).json({ message: "Login successful", success: true, token, user: userData });
-        });
+        );
     } catch (error) {
         return res.status(500).json({ message: "Internal Server Error", success: false });
+    }
+};
+
+const GetCurrentUser = async (req, res) => {
+    try {
+        await ensureUserEmailVerificationTable();
+        db.query(
+            `SELECT u.id, u.firstname, u.lastname, u.email, u.profile_url, u.created_at, u.google_id,
+                    u.is_premium, u.currency, u.country,
+                    CASE WHEN (u.google_id IS NOT NULL AND u.google_id <> '')
+                              OR v.user_id IS NOT NULL THEN 1 ELSE 0 END AS email_verified
+             FROM users u
+             LEFT JOIN user_email_verifications v
+               ON v.user_id = u.id AND v.email = LOWER(u.email)
+             WHERE u.id = ? LIMIT 1`,
+            [req.userId],
+            (error, results) => {
+                if (error) {
+                    console.error("Could not load the current user profile:", error);
+                    return res.status(500).json({ message: "Unable to load your profile.", success: false });
+                }
+                if (results.length === 0) {
+                    return res.status(404).json({ message: "User not found.", success: false });
+                }
+                return res.status(200).json({ success: true, user: results[0] });
+            }
+        );
+    } catch (error) {
+        console.error("Could not load the current user profile:", error);
+        return res.status(500).json({ message: "Unable to load your profile.", success: false });
     }
 };
 
 const GoogleLogin = async (req, res) => {
     const { idToken } = req.body;
 
+    let payload;
     try {
         const ticket = await googleClient.verifyIdToken({
             idToken,
             audience: process.env.GOOGLE_WEB_CLIENT_ID
         });
 
-        const payload = ticket.getPayload();
-        const { email, name, picture, sub: googleId } = payload;
+        payload = ticket.getPayload();
+    } catch (error) {
+        return res.status(401).json({ message: 'Invalid Google token', success: false });
+    }
 
-        db.query('SELECT * FROM users WHERE email = ?', [email], (err, results) => {
-            if (err) return res.status(500).json({ message: 'Database error', success: false });
+    const { email, name, picture, sub: googleId } = payload || {};
+    if (!email || !googleId || payload.email_verified !== true) {
+        return res.status(401).json({ message: 'Google must verify this email address.', success: false });
+    }
 
+    try {
+        const [results] = await db.promise().query(
+            'SELECT * FROM users WHERE LOWER(email) = ? LIMIT 1',
+            [normalizeEmail(email)]
+        );
+
+        if (results.length > 0) {
             const user = results[0];
+            if (user.google_id && user.google_id !== googleId) {
+                return res.status(409).json({ message: 'This email is linked to a different Google account.', success: false });
+            }
 
-            if (results.length > 0) {
-                const token = jwt.sign({ id: user.id }, process.env.JWT_SECRET, { expiresIn: '3650d' });
-                return res.status(200).json({
-                    message: 'Login successful',
-                    success: true,
-                    isNewUser: false,
-                    token,
-                    user
-                });
-            } else {
-                const [firstName, ...lastNameParts] = name.split(' ');
-                return res.status(200).json({
-                    message: 'Google verified, password required',
-                    success: true,
-                    isNewUser: true,
-                    userData: {
-                        firstname: firstName,
-                        lastname: lastNameParts.join(' '),
-                        email,
-                        profile_url: picture,
-                        google_id: googleId,
-                        is_premium: false
-                    }
-                });
+            if (!user.google_id) {
+                await db.promise().query(
+                    "UPDATE users SET google_id = ? WHERE id = ? AND (google_id IS NULL OR google_id = '')",
+                    [googleId, user.id]
+                );
+            }
+
+            const token = jwt.sign({ id: user.id }, process.env.JWT_SECRET, { expiresIn: '3650d' });
+            return res.status(200).json({
+                message: 'Login successful',
+                success: true,
+                isNewUser: false,
+                token,
+                user: { ...user, google_id: googleId, email_verified: 1 }
+            });
+        }
+
+        const [firstName, ...lastNameParts] = String(name || email.split('@')[0]).split(' ');
+        const googleSignupToken = jwt.sign(
+            { purpose: 'google-signup', email: normalizeEmail(email), googleId },
+            process.env.JWT_SECRET,
+            { expiresIn: '10m' }
+        );
+        return res.status(200).json({
+            message: 'Google verified, password required',
+            success: true,
+            isNewUser: true,
+            googleSignupToken,
+            userData: {
+                firstname: firstName,
+                lastname: lastNameParts.join(' '),
+                email,
+                profile_url: picture,
+                google_id: googleId,
+                email_verified: 1,
+                is_premium: false
             }
         });
     } catch (error) {
-        return res.status(401).json({ message: 'Invalid Google token', success: false });
+        console.error('Google sign-in failed:', error);
+        return res.status(500).json({ message: 'Google sign-in failed', success: false });
     }
 };
 
 const RegisterGoogleUser = async (req, res) => {
-    const { firstname, lastname, email, profile_url, google_id, currency, country } = req.body;
+    const { firstname, lastname, email, profile_url, google_id, googleSignupToken, currency, country } = req.body;
+    let signupClaims;
+    try {
+        signupClaims = jwt.verify(googleSignupToken, process.env.JWT_SECRET);
+    } catch (error) {
+        return res.status(403).json({ message: 'Google signup verification is invalid or has expired.', success: false });
+    }
+    if (
+        signupClaims.purpose !== 'google-signup'
+        || signupClaims.email !== normalizeEmail(email)
+        || signupClaims.googleId !== google_id
+    ) {
+        return res.status(403).json({ message: 'Google signup verification does not match this account.', success: false });
+    }
+
     try {
         const generatedPassword = randomBytes(32).toString('hex');
         const hashedPassword = await bcrypt.hash(generatedPassword, 10);
@@ -471,6 +887,8 @@ const RegisterGoogleUser = async (req, res) => {
                         lastname,
                         email,
                         profile_url,
+                        google_id,
+                        email_verified: 1,
                         currency: currency || 'USD',
                         country: country || ''
                     }
@@ -519,11 +937,12 @@ const SetPassword = (req, res) => {
     });
 };
 
-const UpdateProfile = (req, res) => {
-    const { userId, firstName, lastName, email } = req.body;
+const UpdateProfile = async (req, res) => {
+    const userId = req.userId;
+    const { userId: requestedUserId, firstName, lastName, email } = req.body || {};
 
-    if (!userId) {
-        return res.status(400).json({ message: "User ID is required", success: false });
+    if (!userId || (requestedUserId && String(requestedUserId) !== String(userId))) {
+        return res.status(403).json({ message: "You can only update your own profile.", success: false });
     }
 
     if (!firstName && !lastName && !email) {
@@ -531,19 +950,30 @@ const UpdateProfile = (req, res) => {
     }
 
     try {
-        db.query(`UPDATE users SET firstname = ?, lastname = ?, email = ? WHERE id = ?`,
-            [firstName, lastName, email, userId],
-            (err, results) => {
-                if (err) {
-                    return res.status(500).json({ message: "Database error", success: false });
-                }
-                if (results.affectedRows === 0) {
-                    return res.status(404).json({ message: "User not found", success: false });
-                }
-                return res.status(200).json({ message: "Profile updated successfully", success: true });
-            }
+        const [users] = await db.promise().query(
+            "SELECT firstname, lastname, email FROM users WHERE id = ? LIMIT 1",
+            [userId]
         );
+        if (users.length === 0) {
+            return res.status(404).json({ message: "User not found", success: false });
+        }
+
+        if (normalizeEmail(email) !== normalizeEmail(users[0].email)) {
+            return res.status(403).json({
+                message: "Verify your new email address before saving the change.",
+                success: false
+            });
+        }
+
+        const updatedFirstName = typeof firstName === "string" ? firstName.trim() : users[0].firstname;
+        const updatedLastName = typeof lastName === "string" ? lastName.trim() : users[0].lastname;
+        await db.promise().query(
+            "UPDATE users SET firstname = ?, lastname = ? WHERE id = ?",
+            [updatedFirstName, updatedLastName, userId]
+        );
+        return res.status(200).json({ message: "Profile updated successfully", success: true });
     } catch (error) {
+        console.error("Profile update failed:", error);
         return res.status(500).json({ message: "Internal server error", success: false });
     }
 };
@@ -886,7 +1316,8 @@ const UpdatePremiumStatus = (req, res) => {
 }
 
 export {
-    Registration, Login, GoogleLogin, RegisterGoogleUser, SetPassword, UpdateProfile, UpdateSettings, VerifyPassword,
+    Registration, Login, GetCurrentUser, GoogleLogin, RegisterGoogleUser, SetPassword, UpdateProfile, UpdateSettings, VerifyPassword,
     ForgotPassword, VerifyPasswordResetCode, ResetPassword, RequestRegistrationEmailCode, VerifyRegistrationEmailCode,
+    RequestAccountEmailCode, VerifyAccountEmailCode, RequestAccountEmailChangeCode, VerifyAccountEmailChangeCode,
     DeleteAccount, UpdatePremiumStatus
 };
