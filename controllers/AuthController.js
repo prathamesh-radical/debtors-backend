@@ -721,6 +721,7 @@ const Login = async (req, res) => {
                     is_premium: user.is_premium,
                     currency: user.currency,
                     country: user.country,
+                    language: user.language,
                     email_verified: user.email_verified
                 };
 
@@ -737,7 +738,7 @@ const GetCurrentUser = async (req, res) => {
         await ensureUserEmailVerificationTable();
         db.query(
             `SELECT u.id, u.firstname, u.lastname, u.email, u.profile_url, u.created_at, u.google_id,
-                    u.is_premium, u.currency, u.country,
+                    u.is_premium, u.currency, u.country, u.language,
                     CASE WHEN (u.google_id IS NOT NULL AND u.google_id <> '')
                               OR v.user_id IS NOT NULL THEN 1 ELSE 0 END AS email_verified
              FROM users u
@@ -939,13 +940,18 @@ const SetPassword = (req, res) => {
 
 const UpdateProfile = async (req, res) => {
     const userId = req.userId;
-    const { userId: requestedUserId, firstName, lastName, email } = req.body || {};
+    const { userId: requestedUserId, firstName, lastName, email, profileUrl } = req.body || {};
 
     if (!userId || (requestedUserId && String(requestedUserId) !== String(userId))) {
         return res.status(403).json({ message: "You can only update your own profile.", success: false });
     }
 
-    if (!firstName && !lastName && !email) {
+    const hasFirstName = typeof firstName === "string";
+    const hasLastName = typeof lastName === "string";
+    const hasProfileUrl = typeof profileUrl === "string";
+    const hasEmail = email !== undefined && email !== null;
+
+    if (!hasFirstName && !hasLastName && !hasProfileUrl && !hasEmail) {
         return res.status(400).json({ message: "At least one field is required", success: false });
     }
 
@@ -958,18 +964,41 @@ const UpdateProfile = async (req, res) => {
             return res.status(404).json({ message: "User not found", success: false });
         }
 
-        if (normalizeEmail(email) !== normalizeEmail(users[0].email)) {
+        if (hasEmail && normalizeEmail(email) !== normalizeEmail(users[0].email)) {
             return res.status(403).json({
                 message: "Verify your new email address before saving the change.",
                 success: false
             });
         }
 
-        const updatedFirstName = typeof firstName === "string" ? firstName.trim() : users[0].firstname;
-        const updatedLastName = typeof lastName === "string" ? lastName.trim() : users[0].lastname;
+        const fields = [];
+        const values = [];
+
+        if (hasFirstName) {
+            fields.push("firstname = ?");
+            values.push(firstName.trim());
+        }
+        if (hasLastName) {
+            fields.push("lastname = ?");
+            values.push(lastName.trim());
+        }
+        if (hasProfileUrl) {
+            const updatedProfileUrl = profileUrl.trim();
+            if (!updatedProfileUrl) {
+                return res.status(400).json({ message: "Profile image path is required", success: false });
+            }
+            fields.push("profile_url = ?");
+            values.push(updatedProfileUrl);
+        }
+
+        if (fields.length === 0) {
+            return res.status(400).json({ message: "No editable profile field was provided", success: false });
+        }
+
+        values.push(userId);
         await db.promise().query(
-            "UPDATE users SET firstname = ?, lastname = ? WHERE id = ?",
-            [updatedFirstName, updatedLastName, userId]
+            `UPDATE users SET ${fields.join(", ")} WHERE id = ?`,
+            values
         );
         return res.status(200).json({ message: "Profile updated successfully", success: true });
     } catch (error) {
@@ -979,13 +1008,13 @@ const UpdateProfile = async (req, res) => {
 };
 
 const UpdateSettings = (req, res) => {
-    const { userId, currency, country, phone } = req.body;
+    const { userId, currency, country, language, phone } = req.body;
 
     if (!userId) {
         return res.status(400).json({ message: "User ID is required", success: false });
     }
 
-    if (!currency && !country && !phone) {
+    if (!currency && !country && !language && !phone) {
         return res.status(400).json({ message: "At least one field is required", success: false });
     }
 
@@ -1000,6 +1029,10 @@ const UpdateSettings = (req, res) => {
         fields.push("country = ?");
         values.push(country);
     }
+    if (language) {
+        fields.push("language = ?");
+        values.push(language);
+    }
     if (phone) {
         fields.push("phone = ?");
         values.push(phone);
@@ -1011,8 +1044,19 @@ const UpdateSettings = (req, res) => {
         if (err) {
             return res.status(500).json({ message: "Database error", success: false });
         }
-        if (results.affectedRows === 0 && !country) {
-            return res.status(404).json({ message: "User not found", success: false });
+        if (results.affectedRows === 0) {
+            try {
+                const [users] = await db.promise().query(
+                    "SELECT id FROM users WHERE id = ? LIMIT 1",
+                    [userId]
+                );
+                if (users.length === 0) {
+                    return res.status(404).json({ message: "User not found", success: false });
+                }
+            } catch (error) {
+                console.error("Could not verify the settings user:", error);
+                return res.status(500).json({ message: "Database error", success: false });
+            }
         }
 
         if (country) {
