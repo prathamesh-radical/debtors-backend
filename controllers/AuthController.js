@@ -1311,6 +1311,7 @@ const DeleteAccount = (req, res) => {
     };
 };
 
+/*
 const UpdatePremiumStatus = (req, res) => {
     const { userId, isPremium } = req.body;
 
@@ -1330,10 +1331,11 @@ const UpdatePremiumStatus = (req, res) => {
         return res.status(200).json({ success: true, message: "Internal server error" });
     }
 }
+*/
 
 export {
     Registration, Login, GetCurrentUser, GoogleLogin, RegisterGoogleUser, SetPassword, UpdateProfile, UpdateSettings, VerifyPassword,
     ForgotPassword, VerifyPasswordResetCode, ResetPassword, RequestRegistrationEmailCode, VerifyRegistrationEmailCode,
     RequestAccountEmailCode, VerifyAccountEmailCode, RequestAccountEmailChangeCode, VerifyAccountEmailChangeCode,
-    DeleteAccount, UpdatePremiumStatus
+    DeleteAccount /*, UpdatePremiumStatus temporarily hidden */
 };

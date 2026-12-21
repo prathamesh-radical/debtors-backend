@@ -2,7 +2,7 @@ import express from 'express';
 import { authenticateToken } from '../middlewares/VerifyToken.js';
 import {
     DeleteAccount, ForgotPassword, GetCurrentUser, GoogleLogin, Login, RegisterGoogleUser, Registration, ResetPassword, SetPassword,
-    RequestAccountEmailChangeCode, RequestAccountEmailCode, RequestRegistrationEmailCode, UpdatePremiumStatus, UpdateProfile, UpdateSettings,
+    RequestAccountEmailChangeCode, RequestAccountEmailCode, RequestRegistrationEmailCode, /* UpdatePremiumStatus, */ UpdateProfile, UpdateSettings,
     VerifyAccountEmailChangeCode, VerifyAccountEmailCode,
     VerifyPassword, VerifyPasswordResetCode, VerifyRegistrationEmailCode
 } from '../controllers/AuthController.js';
@@ -29,6 +29,6 @@ AuthRoute.put("/update-profile", authenticateToken, UpdateProfile);
 AuthRoute.put("/update-password", SetPassword);
 AuthRoute.post("/verify-password", VerifyPassword);
 AuthRoute.delete("/delete-account", DeleteAccount);
-AuthRoute.put("/update-premium", UpdatePremiumStatus);
+// AuthRoute.put("/update-premium", UpdatePremiumStatus);
 
 export default AuthRoute;
