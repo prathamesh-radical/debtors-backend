@@ -52,11 +52,8 @@ export async function sendRegistrationVerificationEmail(email, code, firstName) 
                     .filter(value => typeof value === "string")
                     .join(": ");
             } catch (error) {
-                console.error("Could not read Brevo email verification error details:", error);
+                throw new Error(`Could not read Brevo error details: ${error.message}`);
             }
-            throw new Error(
-                `Brevo rejected the email verification message with HTTP ${response.status}${providerError ? `: ${providerError}` : ""}.`
-            );
         }
     } finally {
         clearTimeout(timeout);

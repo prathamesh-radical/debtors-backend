@@ -22,11 +22,11 @@ const GetOwedLoanedByContactId = (req, res) => {
     }
 
     const combinedQuery = `
-        SELECT 'owed' AS type, id, user_id, contact_id, amount, creditor_name, from_date, due_date, payment_option, note, created_at, updated_at 
+        SELECT 'owed' AS type, id, user_id, contact_id, amount, creditor_name, from_date, due_date, payment_option, note, created_at, updated_at
         FROM owed 
         WHERE contact_id = ? AND user_id = ?
         UNION ALL
-        SELECT 'loaned' AS type, id, user_id, contact_id, amount, creditor_name, from_date, due_date, payment_option, note, created_at, updated_at 
+        SELECT 'loaned' AS type, id, user_id, contact_id, amount, creditor_name, from_date, due_date, payment_option, note, created_at, updated_at
         FROM loaned 
         WHERE contact_id = ? AND user_id = ?
         ORDER BY created_at DESC

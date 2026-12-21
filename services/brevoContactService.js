@@ -7,8 +7,7 @@ async function getBrevoErrorDetails(response) {
             .filter(value => typeof value === "string" && value)
             .join(": ");
     } catch (error) {
-        console.error("Could not read Brevo contact error details:", error);
-        return "";
+        throw new Error(`Could not read Brevo error details: ${error.message}`);
     }
 }
 
@@ -19,18 +18,11 @@ export async function addBrevoUserContact(user) {
     const country = String(user.country || "").trim();
 
     if (!apiKey || !rawUserListId) {
-        console.error(
-            `Brevo contact sync is not configured. Missing: ${[
-                !apiKey && "API_KEY (or BREVO_API_KEY)",
-                !rawUserListId && "BREVO_USER_LIST_ID",
-            ].filter(Boolean).join(", ")}.`
-        );
-        return false;
+        throw new Error("Brevo contact sync is not configured. Set BREVO_API_KEY (or API_KEY) and BREVO_USER_LIST_ID.");
     }
 
     if (!Number.isSafeInteger(userListId) || userListId <= 0) {
-        console.error("BREVO_USER_LIST_ID must be a positive integer.");
-        return false;
+        throw new Error("BREVO_USER_LIST_ID must be a positive integer.");
     }
 
     const controller = new AbortController();
@@ -58,19 +50,11 @@ export async function addBrevoUserContact(user) {
         });
         if (!response.ok) {
             const providerError = await getBrevoErrorDetails(response);
-            console.error(
-                `Brevo rejected the contact request with HTTP ${response.status}${providerError ? `: ${providerError}` : ""}.`
-            );
             return false;
-        } else {
-            console.log(
-                `Brevo contact request successful (HTTP ${response.status}; COUNTRY ${country ? "included" : "empty"}).`
-            );
         }
 
         return true;
     } catch (error) {
-        console.error("Brevo contact-list request failed:", error);
         return false;
     } finally {
         clearTimeout(timeout);

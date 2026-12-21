@@ -15,7 +15,7 @@ export async function sendWelcomeEmail(user) {
     const senderEmail = process.env.BREVO_SENDER_EMAIL?.trim();
 
     if (!apiKey || !senderEmail) {
-        console.error("Welcome email is not configured. Set BREVO_API_KEY (or API_KEY) and BREVO_SENDER_EMAIL.");
+        throw new Error("Brevo welcome email is not configured. Set API_KEY (or BREVO_API_KEY) and BREVO_SENDER_EMAIL.");
         return false;
     }
 
@@ -55,18 +55,12 @@ export async function sendWelcomeEmail(user) {
                 const body = await response.json();
                 providerError = [body?.code, body?.message].filter(value => typeof value === "string").join(": ");
             } catch (error) {
-                console.error("Could not read Brevo error details:", error);
+                throw new Error(`Could not read Brevo error details: ${error.message}`);
             }
-            console.error(
-                `Brevo rejected the welcome email with HTTP ${response.status}${providerError ? `: ${providerError}` : ""}.`
-            );
             return false;
-        } else {
-            console.log(`Welcome email sent to ${user.email} via Brevo.`);
         }
         return true;
     } catch (error) {
-        console.error("Brevo welcome email request failed:", error);
         return false;
     } finally {
         clearTimeout(timeout);

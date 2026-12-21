@@ -53,13 +53,8 @@ export async function sendPasswordResetEmail(email, code, firstName) {
                     .filter(value => typeof value === "string")
                     .join(": ");
             } catch (error) {
-                console.log("Could not read Brevo password reset email error details:", error);
+                throw new Error(`Brevo rejected the password reset email with HTTP ${response.status}. Additionally, failed to read Brevo error details: ${error.message}`);
             }
-            throw new Error(
-                `Brevo rejected the password reset email with HTTP ${response.status}${providerError ? `: ${providerError}` : ""}.`
-            );
-        } else {
-            console.log(`Sent password reset email to ${email} via Brevo.`);
         }
     } finally {
         clearTimeout(timeout);

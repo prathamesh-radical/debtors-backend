@@ -29,7 +29,6 @@ const ensurePasswordResetTable = async () => {
                 created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
             ) ENGINE=InnoDB
         `).catch((error) => {
-            console.log("error", error);
             passwordResetTablePromise = null;
             throw error;
         });
@@ -131,7 +130,6 @@ const sendRegistrationWelcomeEmail = async (user) => {
         );
         return { brevoContactAdded, welcomeEmailSent: emailSent };
     } catch (error) {
-        console.error("Registration welcome email and contact sync could not be completed:", error);
         if (claimed && !emailSent) {
             try {
                 await db.promise().query(
@@ -139,7 +137,7 @@ const sendRegistrationWelcomeEmail = async (user) => {
                     [user.id]
                 );
             } catch (resetError) {
-                console.error("Could not reset the first-login welcome email status:", resetError);
+                throw new Error(`Failed to reset email_status to 'pending' for user ID ${user.id} after error: ${resetError.message}. Original error: ${error.message}`);
             }
         }
         return { brevoContactAdded, welcomeEmailSent: emailSent };
@@ -153,7 +151,6 @@ const RequestRegistrationEmailCode = async (req, res) => {
         return res.status(400).json({ message: "Please enter a valid email address.", success: false });
     }
     if (!process.env.JWT_SECRET) {
-        console.error("JWT_SECRET is not configured.");
         return res.status(500).json({ message: "Unable to verify email addresses right now.", success: false });
     }
 
@@ -183,7 +180,6 @@ const RequestRegistrationEmailCode = async (req, res) => {
         try {
             await sendRegistrationVerificationEmail(email, code, firstName);
         } catch (mailError) {
-            console.error("Registration verification email could not be sent:", mailError);
             await db.promise().query(
                 "DELETE FROM registration_email_codes WHERE email = ? AND code_hash = ?",
                 [email, codeHash]
@@ -193,7 +189,6 @@ const RequestRegistrationEmailCode = async (req, res) => {
 
         return res.status(200).json({ message: "Verification code sent to your email.", success: true });
     } catch (error) {
-        console.error("Registration verification code request failed:", error);
         return res.status(500).json({ message: "We could not send a verification code right now. Please try again.", success: false });
     }
 };
@@ -205,7 +200,6 @@ const VerifyRegistrationEmailCode = async (req, res) => {
         return res.status(400).json({ message: "A valid email address and 6-digit code are required.", success: false });
     }
     if (!process.env.JWT_SECRET) {
-        console.error("JWT_SECRET is not configured.");
         return res.status(500).json({ message: "Unable to verify the email right now.", success: false });
     }
 
@@ -264,10 +258,9 @@ const VerifyRegistrationEmailCode = async (req, res) => {
             try {
                 await connection.rollback();
             } catch (rollbackError) {
-                console.error("Email verification transaction rollback failed:", rollbackError);
+                throw new Error(`Failed to rollback transaction after error: ${rollbackError.message}. Original error: ${error.message}`);
             }
         }
-        console.error("Registration email verification failed:", error);
         return res.status(500).json({ message: "Unable to verify the email right now.", success: false });
     } finally {
         if (connection) {
@@ -316,7 +309,6 @@ const RequestAccountEmailCode = async (req, res) => {
         try {
             await sendRegistrationVerificationEmail(email, code, user.firstname);
         } catch (mailError) {
-            console.error("Account email verification message could not be sent:", mailError);
             await db.promise().query(
                 "DELETE FROM registration_email_codes WHERE email = ? AND code_hash = ?",
                 [email, codeHash]
@@ -326,7 +318,6 @@ const RequestAccountEmailCode = async (req, res) => {
 
         return res.status(200).json({ message: "Verification code sent to your account email.", success: true });
     } catch (error) {
-        console.error("Account email verification code request failed:", error);
         return res.status(500).json({ message: "We could not send a verification code right now. Please try again.", success: false });
     }
 };
@@ -388,10 +379,9 @@ const VerifyAccountEmailCode = async (req, res) => {
             try {
                 await connection.rollback();
             } catch (rollbackError) {
-                console.error("Account email verification rollback failed:", rollbackError);
+                throw new Error(`Failed to rollback transaction after error: ${rollbackError.message}. Original error: ${error.message}`);
             }
         }
-        console.error("Account email verification failed:", error);
         return res.status(500).json({ message: "Unable to verify your email right now.", success: false });
     } finally {
         if (connection) {
@@ -446,7 +436,6 @@ const RequestAccountEmailChangeCode = async (req, res) => {
         try {
             await sendRegistrationVerificationEmail(email, code, user.firstname);
         } catch (mailError) {
-            console.error("Email change verification message could not be sent:", mailError);
             await db.promise().query(
                 "DELETE FROM account_email_change_codes WHERE user_id = ? AND code_hash = ?",
                 [req.userId, codeHash]
@@ -460,7 +449,6 @@ const RequestAccountEmailChangeCode = async (req, res) => {
             email
         });
     } catch (error) {
-        console.error("Email change verification code request failed:", error);
         return res.status(500).json({ message: "We could not send a verification code right now. Please try again.", success: false });
     }
 };
@@ -542,13 +530,12 @@ const VerifyAccountEmailChangeCode = async (req, res) => {
             try {
                 await connection.rollback();
             } catch (rollbackError) {
-                console.error("Email change verification rollback failed:", rollbackError);
+                throw new Error(`Failed to rollback transaction after error: ${rollbackError.message}. Original error: ${error.message}`);
             }
         }
         if (error.code === "ER_DUP_ENTRY") {
             return res.status(409).json({ message: "This email address is already in use.", success: false });
         }
-        console.error("Email change verification failed:", error);
         return res.status(500).json({ message: "Unable to verify your new email right now.", success: false });
     } finally {
         if (connection) {
@@ -575,7 +562,6 @@ const Registration = async (req, res) => {
         return res.status(403).json({ message: "Please verify your email address before creating an account.", success: false });
     }
     if (!process.env.JWT_SECRET) {
-        console.error("JWT_SECRET is not configured.");
         return res.status(500).json({ message: "Unable to validate email verification right now.", success: false });
     }
 
@@ -656,13 +642,12 @@ const Registration = async (req, res) => {
             try {
                 await connection.rollback();
             } catch (rollbackError) {
-                console.error("Registration transaction rollback failed:", rollbackError);
+                throw new Error(`Failed to rollback transaction after error: ${rollbackError.message}. Original error: ${error.message}`);
             }
         }
         if (error.code === "ER_DUP_ENTRY") {
             return res.status(409).json({ message: "User already exists with this email", success: false });
         }
-        console.error("Registration failed:", error);
         return res.status(500).json({ message: "Internal Server Error", success: false });
     } finally {
         if (connection) {
@@ -748,7 +733,6 @@ const GetCurrentUser = async (req, res) => {
             [req.userId],
             (error, results) => {
                 if (error) {
-                    console.error("Could not load the current user profile:", error);
                     return res.status(500).json({ message: "Unable to load your profile.", success: false });
                 }
                 if (results.length === 0) {
@@ -758,7 +742,6 @@ const GetCurrentUser = async (req, res) => {
             }
         );
     } catch (error) {
-        console.error("Could not load the current user profile:", error);
         return res.status(500).json({ message: "Unable to load your profile.", success: false });
     }
 };
@@ -834,7 +817,6 @@ const GoogleLogin = async (req, res) => {
             }
         });
     } catch (error) {
-        console.error('Google sign-in failed:', error);
         return res.status(500).json({ message: 'Google sign-in failed', success: false });
     }
 };
@@ -1002,7 +984,6 @@ const UpdateProfile = async (req, res) => {
         );
         return res.status(200).json({ message: "Profile updated successfully", success: true });
     } catch (error) {
-        console.error("Profile update failed:", error);
         return res.status(500).json({ message: "Internal server error", success: false });
     }
 };
@@ -1054,7 +1035,6 @@ const UpdateSettings = (req, res) => {
                     return res.status(404).json({ message: "User not found", success: false });
                 }
             } catch (error) {
-                console.error("Could not verify the settings user:", error);
                 return res.status(500).json({ message: "Database error", success: false });
             }
         }
@@ -1077,7 +1057,6 @@ const UpdateSettings = (req, res) => {
                     brevoContactSynced
                 });
             } catch (error) {
-                console.error("Could not sync the updated country to Brevo:", error);
                 return res.status(200).json({
                     message: "Settings updated successfully, but the Brevo contact sync failed",
                     success: true,
@@ -1156,7 +1135,6 @@ const ForgotPassword = async (req, res) => {
         try {
             await sendPasswordResetEmail(email, code);
         } catch (mailError) {
-            console.error("Brevo password reset email could not be sent:", mailError);
             await db.promise().query(
                 "DELETE FROM password_reset_codes WHERE email = ? AND code_hash = ?",
                 [email, codeHash]
@@ -1169,7 +1147,6 @@ const ForgotPassword = async (req, res) => {
             success: true
         });
     } catch (error) {
-        console.log("Password reset request failed:", error);
         return res.status(500).json({ message: "We could not send a code right now. Please try again.", success: false });
     }
 };
@@ -1182,7 +1159,6 @@ const VerifyPasswordResetCode = async (req, res) => {
     }
 
     if (!process.env.JWT_SECRET) {
-        console.error("JWT_SECRET is not configured.");
         return res.status(500).json({ message: "Unable to verify the code right now.", success: false });
     }
 
@@ -1224,7 +1200,6 @@ const VerifyPasswordResetCode = async (req, res) => {
 
         return res.status(200).json({ message: "Verification code accepted.", success: true, resetToken });
     } catch (error) {
-        console.log("Password reset code verification failed:", error);
         return res.status(500).json({ message: "Unable to verify the code right now.", success: false });
     }
 };
@@ -1236,7 +1211,6 @@ const ResetPassword = async (req, res) => {
     }
 
     if (!process.env.JWT_SECRET) {
-        console.error("JWT_SECRET is not configured.");
         return res.status(500).json({ message: "Unable to reset the password right now.", success: false });
     }
 
@@ -1282,11 +1256,9 @@ const ResetPassword = async (req, res) => {
         await connection.commit();
         return res.status(200).json({ message: "Password reset successfully.", success: true });
     } catch (error) {
-        console.log("Password reset failed:", error);
         if (connection) {
             await connection.rollback();
         }
-        console.log("Password reset failed:", error);
         return res.status(500).json({ message: "Unable to reset the password right now.", success: false });
     } finally {
         if (connection) {
